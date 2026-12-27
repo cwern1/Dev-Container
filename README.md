@@ -2,6 +2,16 @@
 
 Per-project Linux micro-VMs on Apple Silicon (via Apple's `container` CLI) for running **Antigravity CLI (`agy`)** with zero host filesystem mounts and loopback-only port forwarding.
 
+## Why This Exists
+
+AI coding agents need freedom to install packages, run shell commands, spin up dev servers, and drive headless browsers—but running them directly on your Mac exposes your personal files, credentials, SSH keys, and host environment.
+
+This repo provides a minimal, auditable two-file setup (`Dockerfile` + `devbox`) that runs **Antigravity CLI (`agy`)** inside per-project Linux micro-VMs on Apple Silicon:
+
+- **Hard isolation:** Each project gets its own VM and named volume with zero host filesystem mounts, no SSH/socket/env passthrough, and no `sudo`.
+- **Ready to build:** Python/`uv`, Playwright + Chromium, hardened Node.js (`ignore-scripts=true`), Cloudflare tooling + skills, and GitHub CLI come pre-installed.
+- **Low friction:** Sign in once (persisted in `agy-auth`), preview apps in your normal Mac browser over `127.0.0.1`, and move code explicitly via Git or `./devbox export`.
+
 ## Quickstart
 
 Requires macOS on Apple Silicon with Apple's `container` CLI running (`container system start`).

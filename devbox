@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IMAGE_NAME="agy-dev:latest"
+AUTH_VOLUME="agy-auth"
+PREFIX="agy-"
+WS_PREFIX="agy-ws-"
+DEFAULT_PORTS=("8000:8000" "5173:5173" "8787:8787")
+DEFAULT_CPUS="4"
+DEFAULT_MEMORY="4G"
+SHM_SIZE="1G"
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage: ./devbox <command> [args...]
+
+Commands:
+  build                                           Build the agy-dev:latest image
+  up <project> [-p <port> ...] [--cpus N] [--memory SIZE]
+                                                  Create or start an isolated project container
+                                                  Default ports: 8000:8000, 5173:5173, 8787:8787 (127.0.0.1 only)
+  login <project>                                 Sign in to Antigravity CLI (--no-browser)
+  cf-login <project>                              Sign in to Cloudflare cf CLI (--no-browser)
+  agy <project> [args...]                         Run Antigravity CLI inside /workspace
+  shell <project>                                 Open a bash shell inside /workspace
+  stop <project>                                  Stop the project container
+  rm <project> [--delete-volume]                  Remove the container (optionally its workspace volume)
+  ls                                              List agy-* containers and volumes
+  export <project> <local-dest>                   Copy /workspace out to a local path
+  help                                            Show this help message
+EOF
+}
+
+require_container_cli() {
+    command -v container >/dev/null 2>&1 || die "Apple 'container' CLI not found on PATH."
+}
+
+ensure_system_running() {
+    require_container_cli
+    if ! container system status >/dev/null 2>&1; then
+        die "Apple container system is not running. Start it first with: container system start"
+    fi
+}
+
+validate_project() {
+    local project="${1:-}"
+    [[ -n "$project" ]] || die "Project name is required."
+    [[ "$project" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] \
+        || die "Invalid project name '$project'. Use only letters, digits, '.', '_', or '-'."
+}
+
+container_name() {
+    echo "${PREFIX}${1}"
+}
+
+workspace_volume() {
+    echo "${WS_PREFIX}${1}"
+}
+
+container_exists() {
+    local name="$1"
+    container list --all --quiet | grep -Fxq "$name"
+}
+
+container_running() {
+    local name="$1"
+    container list --quiet | grep -Fxq "$name"
+}
+
+volume_exists() {
+    local vol="$1"
+    container volume list --quiet | grep -Fxq "$vol"
+}
+
+ensure_volume() {
+    local vol="$1"
+    if ! volume_exists "$vol"; then
+        echo "Creating volume '$vol'..."
+        container volume create "$vol" >/dev/null
+        echo "Initializing ownership of '$vol' for user dev (1000:1000)..."
+        container run --rm -u 0 \
+            --mount "type=volume,source=${vol},target=/mnt" \
+            "$IMAGE_NAME" \
+            chown 1000:1000 /mnt
+    fi
+}
+
+sync_container_defaults() {
+    local name="$1"
+    container exec "$name" bash -lc '
+set -euo pipefail
+mkdir -p /home/dev/.gemini/config/skills /home/dev/.gemini/config-xdg
+
+if [ -d /opt/cloudflare-skills/skills ]; then
+    for skill_dir in /opt/cloudflare-skills/skills/*; do
+        [ -d "$skill_dir" ] || continue
+        skill_name="$(basename "$skill_dir")"
+        target="/home/dev/.gemini/config/skills/${skill_name}"
+        if [ -L "$target" ] || [ ! -e "$target" ]; then
+            ln -sfn "$skill_dir" "$target"
+        fi
+    done
+fi
+
+gemini_md="/home/dev/.gemini/config/GEMINI.md"
+if [ ! -e "$gemini_md" ]; then
+    cat > "$gemini_md" <<'"'"'EOF'"'"'
+# Container Development Guidelines
+
+## Cloudflare
+- Prefer the `cf` CLI (`cf cli search`, `cf schema`, `cf docs search`, `cf init`, `cf dev`, `cf build`, `cf deploy`) for Cloudflare projects unless the project already has a Wrangler configuration file (`wrangler.jsonc`, `wrangler.json`, or `wrangler.toml`) or uses Python Workers (`pywrangler`).
+- Preview commands with `--dry-run` before making remote changes when unsure.
+
+## Local Web Servers & Port Forwarding
+- Bind dev servers to `0.0.0.0` (not `127.0.0.1`) so forwarded localhost ports are reachable from the host browser, for example:
+  - `uv run uvicorn main:app --host 0.0.0.0 --port 8000`
+  - `cf dev --host 0.0.0.0`
+  - `wrangler dev --ip 0.0.0.0 --port 8787`
+EOF
+fi
+'
+}
+
+normalize_port() {
+    local spec="$1"
+    local host_port container_port proto=""
+
+    if [[ "$spec" == */* ]]; then
+        proto="/${spec#*/}"
+        spec="${spec%%/*}"
+        [[ "$proto" == "/tcp" || "$proto" == "/udp" ]] \
+            || die "Invalid port protocol in '$1'. Use /tcp or /udp."
+    fi
+
+    if [[ "$spec" =~ ^[0-9]+$ ]]; then
+        host_port="$spec"
+        container_port="$spec"
+    elif [[ "$spec" =~ ^[0-9]+:[0-9]+$ ]]; then
+        host_port="${spec%%:*}"
+        container_port="${spec#*:}"
+    else
+        die "Invalid port spec '$1'. Use <port> or <host-port>:<container-port> (always bound to 127.0.0.1)."
+    fi
+
+    echo "127.0.0.1:${host_port}:${container_port}${proto}"
+}
+
+cmd_build() {
+    ensure_system_running
+    echo "Building $IMAGE_NAME from $SCRIPT_DIR..."
+    container build -t "$IMAGE_NAME" "$SCRIPT_DIR"
+    echo "Built $IMAGE_NAME."
+}
+
+cmd_up() {
+    ensure_system_running
+    local project="${1:-}"
+    shift || true
+    validate_project "$project"
+
+    local cpus="$DEFAULT_CPUS"
+    local memory="$DEFAULT_MEMORY"
+    local ports=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -p|--publish)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                ports+=("$(normalize_port "$2")")
+                shift 2
+                ;;
+            --cpus)
+                [[ $# -ge 2 ]] || die "Missing value for --cpus"
+                cpus="$2"
+                shift 2
+                ;;
+            --memory)
+                [[ $# -ge 2 ]] || die "Missing value for --memory"
+                memory="$2"
+                shift 2
+                ;;
+            *)
+                die "Unknown option for 'up': $1"
+                ;;
+        esac
+    done
+
+    local name ws_vol
+    name="$(container_name "$project")"
+    ws_vol="$(workspace_volume "$project")"
+
+    if container_running "$name"; then
+        echo "Container '$name' is already running."
+        return 0
+    fi
+
+    if container_exists "$name"; then
+        echo "Starting existing container '$name'..."
+        container start "$name" >/dev/null
+        sync_container_defaults "$name"
+        echo "Started '$name'."
+        echo "  Shell:    ./devbox shell $project"
+        echo "  AGY:      ./devbox agy $project"
+        echo "  CF Login: ./devbox cf-login $project"
+        return 0
+    fi
+
+    if [[ ${#ports[@]} -eq 0 ]]; then
+        for p in "${DEFAULT_PORTS[@]}"; do
+            ports+=("$(normalize_port "$p")")
+        done
+    fi
+
+    ensure_volume "$AUTH_VOLUME"
+    ensure_volume "$ws_vol"
+
+    local publish_args=()
+    for p in "${ports[@]}"; do
+        publish_args+=(-p "$p")
+    done
+
+    echo "Creating and starting isolated container '$name'..."
+    # Strict isolation:
+    #   - Zero host bind mounts (only named volumes)
+    #   - No --ssh, no --publish-socket, no host env passthrough, no --virtualization, no --cap-add
+    #   - Loopback-only (127.0.0.1) port forwarding
+    #   - Runs as unprivileged user 'dev' (UID 1000) defined in the image
+    container run -d \
+        --name "$name" \
+        --init \
+        --cpus "$cpus" \
+        --memory "$memory" \
+        --shm-size "$SHM_SIZE" \
+        --mount "type=volume,source=${ws_vol},target=/workspace" \
+        --mount "type=volume,source=${AUTH_VOLUME},target=/home/dev/.gemini" \
+        "${publish_args[@]}" \
+        "$IMAGE_NAME" >/dev/null
+
+    sync_container_defaults "$name"
+
+    echo "Container '$name' is running (user: dev, CPUs: $cpus, memory: $memory)."
+    echo "Volumes:"
+    echo "  $ws_vol -> /workspace"
+    echo "  $AUTH_VOLUME -> /home/dev/.gemini"
+    echo "Forwarded ports (loopback only):"
+    for p in "${ports[@]}"; do
+        echo "  $p"
+    done
+    echo "Next steps:"
+    echo "  ./devbox login $project      # sign in to Antigravity CLI (saved in $AUTH_VOLUME)"
+    echo "  ./devbox cf-login $project   # sign in to Cloudflare cf CLI (saved in $AUTH_VOLUME)"
+    echo "  ./devbox agy $project        # launch Antigravity CLI in /workspace"
+    echo "  ./devbox shell $project      # open bash in /workspace"
+}
+
+cmd_login() {
+    ensure_system_running
+    local project="${1:-}"
+    validate_project "$project"
+    local name
+    name="$(container_name "$project")"
+    container_running "$name" || die "Container '$name' is not running. Start it with: ./devbox up $project"
+    exec container exec -it -w /workspace "$name" agy login --no-browser
+}
+
+cmd_cf_login() {
+    ensure_system_running
+    local project="${1:-}"
+    validate_project "$project"
+    local name
+    name="$(container_name "$project")"
+    container_running "$name" || die "Container '$name' is not running. Start it with: ./devbox up $project"
+    exec container exec -it -w /workspace "$name" cf auth login --no-browser
+}
+
+cmd_agy() {
+    ensure_system_running
+    local project="${1:-}"
+    shift || true
+    validate_project "$project"
+    local name
+    name="$(container_name "$project")"
+    container_running "$name" || die "Container '$name' is not running. Start it with: ./devbox up $project"
+    if ! container exec "$name" agy login --status >/dev/null 2>&1; then
+        echo "Note: Antigravity CLI is not signed in yet. Run './devbox login $project' first if sign-in fails." >&2
+    fi
+    exec container exec -it -w /workspace "$name" agy "$@"
+}
+
+cmd_shell() {
+    ensure_system_running
+    local project="${1:-}"
+    validate_project "$project"
+    local name
+    name="$(container_name "$project")"
+    container_running "$name" || die "Container '$name' is not running. Start it with: ./devbox up $project"
+    exec container exec -it -w /workspace "$name" bash
+}
+
+cmd_stop() {
+    ensure_system_running
+    local project="${1:-}"
+    validate_project "$project"
+    local name
+    name="$(container_name "$project")"
+    container_exists "$name" || die "Container '$name' does not exist."
+    container stop "$name"
+    echo "Stopped '$name'."
+}
+
+cmd_rm() {
+    ensure_system_running
+    local project="${1:-}"
+    shift || true
+    validate_project "$project"
+
+    local delete_vol=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --delete-volume)
+                delete_vol=true
+                shift
+                ;;
+            *)
+                die "Unknown option for 'rm': $1"
+                ;;
+        esac
+    done
+
+    local name ws_vol
+    name="$(container_name "$project")"
+    ws_vol="$(workspace_volume "$project")"
+
+    if container_exists "$name"; then
+        if container_running "$name"; then
+            container stop "$name" >/dev/null
+        fi
+        container rm "$name" >/dev/null
+        echo "Removed container '$name'."
+    else
+        echo "Container '$name' does not exist."
+    fi
+
+    if [[ "$delete_vol" == true ]]; then
+        if volume_exists "$ws_vol"; then
+            container volume rm "$ws_vol" >/dev/null
+            echo "Deleted volume '$ws_vol'."
+        else
+            echo "Volume '$ws_vol' does not exist."
+        fi
+    else
+        echo "Workspace volume '$ws_vol' kept (pass --delete-volume to delete it)."
+    fi
+    echo "Shared auth volume '$AUTH_VOLUME' kept."
+}
+
+cmd_ls() {
+    ensure_system_running
+    echo "=== Containers (${PREFIX}*) ==="
+    container list --all | awk -v p="$PREFIX" 'NR==1 || index($1, p)==1'
+    echo ""
+    echo "=== Volumes (${PREFIX}*) ==="
+    container volume list | awk -v p="$PREFIX" 'NR==1 || index($1, p)==1'
+}
+
+cmd_export() {
+    ensure_system_running
+    local project="${1:-}"
+    local dest="${2:-}"
+    validate_project "$project"
+    [[ -n "$dest" ]] || die "Destination path is required. Usage: ./devbox export <project> <local-dest>"
+    local name
+    name="$(container_name "$project")"
+    container_exists "$name" || die "Container '$name' does not exist."
+    container cp "${name}:/workspace" "$dest"
+    echo "Exported ${name}:/workspace to $dest"
+}
+
+main() {
+    local cmd="${1:-help}"
+    shift || true
+    case "$cmd" in
+        build)  cmd_build "$@" ;;
+        up)     cmd_up "$@" ;;
+        login)    cmd_login "$@" ;;
+        cf-login) cmd_cf_login "$@" ;;
+        agy)      cmd_agy "$@" ;;
+        shell)  cmd_shell "$@" ;;
+        stop)   cmd_stop "$@" ;;
+        rm)     cmd_rm "$@" ;;
+        ls)     cmd_ls "$@" ;;
+        export) cmd_export "$@" ;;
+        help|-h|--help) usage ;;
+        *) die "Unknown command '$cmd'. Run './devbox help' for usage." ;;
+    esac
+}
+
+main "$@"

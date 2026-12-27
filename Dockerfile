@@ -24,6 +24,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libunwind8 \
     && rm -rf /var/lib/apt/lists/*
 
+# Install GitHub CLI (gh) from the official apt repository
+RUN mkdir -p -m 755 /etc/apt/keyrings \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gh \
+    && rm -rf /var/lib/apt/lists/* \
+    && gh --version
+
 # Install Cloudflare official CLIs (cf 1.0 and wrangler)
 RUN npm install --global cf@latest wrangler@latest \
     && npm cache clean --force
@@ -43,7 +54,7 @@ RUN pip install --no-cache-dir playwright \
 # Create unprivileged user 'dev' (UID/GID 1000) with no sudo access
 RUN groupadd --gid 1000 dev \
     && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/dev --shell /bin/bash dev \
-    && mkdir -p /workspace /home/dev/.gemini \
+    && mkdir -p /workspace /home/dev/.gemini/config-xdg/git \
     && chown -R dev:dev /workspace /home/dev
 
 USER dev
@@ -53,6 +64,10 @@ ENV PATH="/home/dev/.local/bin:${PATH}"
 ENV HOST="0.0.0.0"
 ENV WRANGLER_SEND_METRICS=false
 ENV XDG_CONFIG_HOME=/home/dev/.gemini/config-xdg
+ENV GIT_CONFIG_GLOBAL=/home/dev/.gemini/config-xdg/git/config
+
+# Harden npm for 'dev': block dependency lifecycle scripts by default (override per-package with `npm rebuild <pkg>`)
+RUN printf 'ignore-scripts=true\n' > /home/dev/.npmrc
 
 # Install Antigravity CLI as 'dev' so it can self-update inside /home/dev/.local/bin
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \

@@ -21,12 +21,13 @@ usage() {
 Usage: ./devbox <command> [args...]
 
 Commands:
-  build                                           Build the agy-dev:latest image
+  build [--no-cache]                              Build the agy-dev:latest image (--no-cache to pull fresh patches)
   up <project> [-p <port> ...] [--cpus N] [--memory SIZE]
                                                   Create or start an isolated project container
                                                   Default ports: 8000:8000, 5173:5173, 8787:8787 (127.0.0.1 only)
   login <project>                                 Sign in to Antigravity CLI (--no-browser)
   cf-login <project>                              Sign in to Cloudflare cf CLI (--no-browser)
+  gh-login <project> [args...]                    Sign in to GitHub CLI (gh auth login)
   agy <project> [args...]                         Run Antigravity CLI inside /workspace
   shell <project>                                 Open a bash shell inside /workspace
   stop <project>                                  Stop the project container
@@ -95,7 +96,7 @@ sync_container_defaults() {
     local name="$1"
     container exec "$name" bash -lc '
 set -euo pipefail
-mkdir -p /home/dev/.gemini/config/skills /home/dev/.gemini/config-xdg
+mkdir -p /home/dev/.gemini/config/skills /home/dev/.gemini/config-xdg/git
 
 if [ -d /opt/cloudflare-skills/skills ]; then
     for skill_dir in /opt/cloudflare-skills/skills/*; do
@@ -122,6 +123,10 @@ if [ ! -e "$gemini_md" ]; then
   - `uv run uvicorn main:app --host 0.0.0.0 --port 8000`
   - `cf dev --host 0.0.0.0`
   - `wrangler dev --ip 0.0.0.0 --port 8787`
+
+## Node / npm Security
+- `ignore-scripts=true` is enabled in `~/.npmrc` to block malicious install scripts by default.
+- Do not disable it globally; if a trusted package genuinely needs its build/install script (e.g. `esbuild`, `sharp`), run `npm rebuild <package>`.
 EOF
 fi
 '
@@ -153,8 +158,24 @@ normalize_port() {
 
 cmd_build() {
     ensure_system_running
+    local build_args=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-cache)
+                build_args+=(--no-cache)
+                shift
+                ;;
+            *)
+                die "Unknown option for 'build': $1"
+                ;;
+        esac
+    done
     echo "Building $IMAGE_NAME from $SCRIPT_DIR..."
-    container build -t "$IMAGE_NAME" "$SCRIPT_DIR"
+    if [[ ${#build_args[@]} -gt 0 ]]; then
+        container build "${build_args[@]}" -t "$IMAGE_NAME" "$SCRIPT_DIR"
+    else
+        container build -t "$IMAGE_NAME" "$SCRIPT_DIR"
+    fi
     echo "Built $IMAGE_NAME."
 }
 
@@ -208,6 +229,7 @@ cmd_up() {
         echo "  Shell:    ./devbox shell $project"
         echo "  AGY:      ./devbox agy $project"
         echo "  CF Login: ./devbox cf-login $project"
+        echo "  GH Login: ./devbox gh-login $project"
         return 0
     fi
 
@@ -255,6 +277,7 @@ cmd_up() {
     echo "Next steps:"
     echo "  ./devbox login $project      # sign in to Antigravity CLI (saved in $AUTH_VOLUME)"
     echo "  ./devbox cf-login $project   # sign in to Cloudflare cf CLI (saved in $AUTH_VOLUME)"
+    echo "  ./devbox gh-login $project   # sign in to GitHub CLI (saved in $AUTH_VOLUME)"
     echo "  ./devbox agy $project        # launch Antigravity CLI in /workspace"
     echo "  ./devbox shell $project      # open bash in /workspace"
 }
@@ -277,6 +300,17 @@ cmd_cf_login() {
     name="$(container_name "$project")"
     container_running "$name" || die "Container '$name' is not running. Start it with: ./devbox up $project"
     exec container exec -it -w /workspace "$name" cf auth login --no-browser
+}
+
+cmd_gh_login() {
+    ensure_system_running
+    local project="${1:-}"
+    shift || true
+    validate_project "$project"
+    local name
+    name="$(container_name "$project")"
+    container_running "$name" || die "Container '$name' is not running. Start it with: ./devbox up $project"
+    exec container exec -it -w /workspace "$name" gh auth login "$@"
 }
 
 cmd_agy() {
@@ -390,6 +424,7 @@ main() {
         up)     cmd_up "$@" ;;
         login)    cmd_login "$@" ;;
         cf-login) cmd_cf_login "$@" ;;
+        gh-login) cmd_gh_login "$@" ;;
         agy)      cmd_agy "$@" ;;
         shell)  cmd_shell "$@" ;;
         stop)   cmd_stop "$@" ;;

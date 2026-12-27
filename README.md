@@ -16,6 +16,7 @@ Requires macOS on Apple Silicon with Apple's `container` CLI running (`container
 # 3. Sign in once (saved in the shared agy-auth volume)
 ./devbox login myapp
 ./devbox cf-login myapp   # optional: Cloudflare cf CLI auth
+./devbox gh-login myapp   # optional: GitHub CLI auth
 
 # 4. Launch Antigravity CLI inside /workspace
 ./devbox agy myapp
@@ -27,10 +28,11 @@ For another project, auth is already shared — just run `./devbox up other-app`
 
 | Command | Description |
 | --- | --- |
-| `./devbox build` | Build `agy-dev:latest` from `Dockerfile` |
+| `./devbox build [--no-cache]` | Build `agy-dev:latest` from `Dockerfile` (`--no-cache` for fresh security patches) |
 | `./devbox up <project> [-p <port> ...] [--cpus N] [--memory SIZE]` | Create or start container (defaults: `4` CPUs, `4G` RAM, ports `8000`, `5173`, `8787`) |
 | `./devbox login <project>` | Sign in to Antigravity CLI (`--no-browser`) |
 | `./devbox cf-login <project>` | Sign in to Cloudflare `cf` CLI (`--no-browser`) |
+| `./devbox gh-login <project>` | Sign in to GitHub CLI (`gh auth login`) |
 | `./devbox agy <project> [args...]` | Launch Antigravity CLI in `/workspace` |
 | `./devbox shell <project>` | Open a `bash` shell in `/workspace` |
 | `./devbox stop <project>` | Stop the container (keeps volumes) |
@@ -43,7 +45,7 @@ Custom port example: `./devbox up myapp -p 3000 -p 8080:8000 --cpus 6 --memory 8
 ## What's Inside
 
 - **Agent:** `agy`, 25 [`cloudflare/skills`](https://github.com/cloudflare/skills) auto-linked into `~/.gemini/config/skills/`, starter `~/.gemini/config/GEMINI.md`.
-- **Runtimes & Tools:** Python 3 (`python:3-slim`), `uv`/`uvx`, Playwright + Chromium (`/opt/ms-playwright`), Node.js LTS, Cloudflare `cf` 1.0, `wrangler`, `pywrangler`, plus `git`, `curl`, `ripgrep`, `jq`, `nano`.
+- **Runtimes & Tools:** Python 3 (`python:3-slim`), `uv`/`uvx`, Playwright + Chromium (`/opt/ms-playwright`), Node.js LTS, Cloudflare `cf` 1.0, `wrangler`, `pywrangler`, GitHub CLI (`gh`), plus `git`, `curl`, `ripgrep`, `jq`, `nano`.
 - **Storage:** `/workspace` uses a per-project volume (`agy-ws-<project>`); `/home/dev/.gemini` uses a shared auth volume (`agy-auth`).
 
 ## Usage Notes
@@ -51,5 +53,6 @@ Custom port example: `./devbox up myapp -p 3000 -p 8080:8000 --cpus 6 --memory 8
 - **Previewing web apps:** Bind dev servers to `0.0.0.0` (e.g. `uvicorn main:app --host 0.0.0.0 --port 8000`, `cf dev --host 0.0.0.0`, `wrangler dev --ip 0.0.0.0 --port 8787`) and open `http://localhost:<port>` on your Mac.
 - **Cloudflare auth & MCP:** Use `./devbox cf-login <project>` or export `CLOUDFLARE_API_TOKEN`. Optional MCP plugin: `agy plugin install cloudflare@antigravity-plugins-partners` inside `./devbox shell <project>`.
 - **Playwright:** `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright` is pre-set so `uv` environments reuse Chromium without re-downloading.
-- **Moving code:** Use Git inside the container or `./devbox export <project> <local-dest>`.
+- **npm hardening:** `ignore-scripts=true` is set in `~/.npmrc` to block supply-chain install scripts by default; run `npm rebuild <pkg>` for trusted native packages if needed.
+- **Moving code:** Use Git inside the container (sign in with `./devbox gh-login <project>` or export `GH_TOKEN`) or `./devbox export <project> <local-dest>`.
 - **Isolation:** Runs as unprivileged `dev` (UID `1000`, no `sudo`) inside an Apple `Virtualization.framework` VM with zero host mounts, no SSH/socket/env passthrough, and `127.0.0.1`-only ports.
